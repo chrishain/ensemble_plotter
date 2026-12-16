@@ -21,6 +21,16 @@ cover over 6-hour buckets (at 3, 9, 15... h the value covers the last 3 h; at
 amounts/means; at --step 6 every column is already a 6-hour value. Max/min
 temperature stay as the archive gives them (extreme over the last 3 or 6 h).
 
+Precipitation type: snowfall, snow_water, rain, freezing_rain and
+ice_pellets are derived from total precipitation and GEFS's categorical
+type flags (crain, csnow, cfrzr, cicep). Each step's precipitation is given
+to the type(s) flagged at the end of that step; when several are flagged at
+once it is split equally between them (--mixed split, default) or credited
+in full to each (--mixed full, which reads only the flag for the requested
+type). Snowfall depth uses a fixed snow-to-liquid ratio (--slr, default
+10:1); the other types are liquid equivalent. --accumulate plots running
+totals from the start of the run instead of per-step amounts.
+
 Requires: dynamical-catalog>=1 (brings icechunk, xarray, zarr, gribberish), matplotlib.
 
 Examples
@@ -28,6 +38,8 @@ Examples
     python gefs_chiclet.py --lat 35.0 --lon -97.5 --var temperature_2m
     python gefs_chiclet.py --lat 33.75 --lon -84.4 \\
         --var temperature_2m total_precipitation_surface wind_speed_10m --step 6
+    python gefs_chiclet.py --lat 44.5 --lon -73.2 \
+        --var snowfall freezing_rain rain --accumulate --imperial --slr 12
     python gefs_chiclet.py --lat 40.0 --lon -105.0 --var temperature_2m \\
         --imperial --cmap coolwarm --vmin 0 --vmax 60
     python gefs_chiclet.py --list-vars
@@ -77,7 +89,12 @@ class VarSpec:
     vmax: float | None = None
     bucket: str | None = None  # "sum" or "mean": stored over 6 h buckets
     valid_range: tuple[float | None, float | None] = (None, None)  # raw values outside -> NaN
-    step_label: bool = False  # label/units carry the step length ("3 h precipitation")
+    step_label: bool = False  # label carries the step length ("cloud cover (3 h mean)")
+    period_sum: bool = False  # amount per step: "3 h precipitation [mm / 3 h]", or accumulated
+    level_kind: str | None = None  # key into LEVELS for fixed precip/snow colour levels
+    ptype: str | None = None  # categorical precip-type flag this amount is assigned by
+    accumulate: bool = False  # running total from the start of the run
+    mixed: str = "split"  # several types flagged at once: "split" equally or "full" to each
 
 
 # Display settings per variable. Anything in the archive not listed here is
@@ -90,8 +107,29 @@ VARS: dict[str, VarSpec] = {
     "soil_temperature_0_10cm": VarSpec("0-10 cm soil temperature", "°C", "RdYlBu_r"),
     "relative_humidity_2m": VarSpec("2 m relative humidity", "%", "BrBG"),
     "total_precipitation_surface": VarSpec(
-        "{h} h precipitation", "mm / {h} h", "YlGnBu", sequential_from_zero=True,
-        levels=(0.1, 0.25, 0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30), bucket="sum", step_label=True,
+        "precipitation", "mm", "YlGnBu", sequential_from_zero=True, bucket="sum",
+        period_sum=True, level_kind="liquid",
+    ),
+    # Derived: total precipitation assigned by the categorical type flags.
+    "snowfall": VarSpec(
+        "snowfall ({slr:g}:1 SLR)", "cm", "PuBu", sequential_from_zero=True, period_sum=True,
+        level_kind="snow", ptype="categorical_snow_surface",
+    ),
+    "snow_water": VarSpec(
+        "snow (liquid equivalent)", "mm", "PuBu", sequential_from_zero=True, period_sum=True,
+        level_kind="liquid", ptype="categorical_snow_surface",
+    ),
+    "rain": VarSpec(
+        "rain", "mm", "YlGnBu", sequential_from_zero=True, period_sum=True,
+        level_kind="liquid", ptype="categorical_rain_surface",
+    ),
+    "freezing_rain": VarSpec(
+        "freezing rain (liquid equivalent)", "mm", "RdPu", sequential_from_zero=True,
+        period_sum=True, level_kind="liquid", ptype="categorical_freezing_rain_surface",
+    ),
+    "ice_pellets": VarSpec(
+        "ice pellets (liquid equivalent)", "mm", "Oranges", sequential_from_zero=True,
+        period_sum=True, level_kind="liquid", ptype="categorical_ice_pellets_surface",
     ),
     "precipitable_water_atmosphere": VarSpec("Precipitable water", "mm", "YlGnBu", sequential_from_zero=True),
     "percent_frozen_precipitation_surface": VarSpec(
@@ -148,15 +186,29 @@ DIVERGING = {"wind_u_10m", "wind_v_10m", "sensible_heat_flux_surface"}
 # Pressure (hPa = mb), energy, fluxes and percentages keep their units.
 IMPERIAL = {
     "°C": ("°F", 1.8, 32.0),
-    "mm / {h} h": ("in / {h} h", 1 / 25.4, 0.0),
     "mm": ("in", 1 / 25.4, 0.0),
     "cm": ("in", 1 / 2.54, 0.0),
     "m": ("ft", 3.28084, 0.0),
     "km": ("mi", 0.621371, 0.0),
     "m s⁻¹": ("mph", 2.236936, 0.0),
 }
-IMPERIAL_LEVELS = {
-    "total_precipitation_surface": (0.01, 0.02, 0.05, 0.1, 0.15, 0.25, 0.5, 0.75, 1, 1.5, 2, 3),
+PRECIP_TOTAL = "total_precipitation_surface"
+PTYPE_FLAGS = (
+    "categorical_rain_surface", "categorical_snow_surface",
+    "categorical_freezing_rain_surface", "categorical_ice_pellets_surface",
+)
+
+# Fixed colour levels for amounts: (kind, imperial, accumulated) -> levels.
+# Values below the first level are white.
+LEVELS = {
+    ("liquid", False, False): (0.1, 0.25, 0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30),  # mm
+    ("liquid", True, False): (0.01, 0.02, 0.05, 0.1, 0.15, 0.25, 0.5, 0.75, 1, 1.5, 2, 3),  # in
+    ("liquid", False, True): (0.1, 1, 2.5, 5, 10, 15, 25, 40, 60, 80, 100, 150),  # mm
+    ("liquid", True, True): (0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6),  # in
+    ("snow", False, False): (0.1, 0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50),  # cm
+    ("snow", True, False): (0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 12, 18),  # in
+    ("snow", False, True): (0.1, 1, 2.5, 5, 10, 15, 20, 30, 50, 75, 100, 150),  # cm
+    ("snow", True, True): (0.1, 0.5, 1, 2, 3, 4, 6, 8, 12, 18, 24, 36),  # in
 }
 
 
@@ -182,11 +234,21 @@ def wrap_lon(lon: float) -> float:
     return ((lon + 180.0) % 360.0) - 180.0
 
 
-def raw_sources(names: list[str]) -> list[str]:
+def var_sources(name: str, mixed: str = "split") -> tuple[str, ...]:
+    """Archive variables needed to plot one (possibly derived) variable."""
+    spec = VARS.get(name)
+    if spec and spec.ptype:
+        flags = PTYPE_FLAGS if mixed == "split" else (spec.ptype,)
+        return (PRECIP_TOTAL, *flags)
+    if spec and spec.sources:
+        return spec.sources
+    return (name,)
+
+
+def raw_sources(names: list[str], mixed: str = "split") -> list[str]:
     out: list[str] = []
     for n in names:
-        spec = VARS.get(n)
-        for s in (spec.sources if spec and spec.sources else (n,)):
+        for s in var_sources(n, mixed):
             if s not in out:
                 out.append(s)
     return out
@@ -267,16 +329,27 @@ def debucket(da: xr.DataArray, kind: str) -> xr.DataArray:
 
 def display_spec(
     name: str, step: int, native_units: str = "", imperial: bool = False, cmap: str | None = None,
-    vmin: float | None = None, vmax: float | None = None,
+    vmin: float | None = None, vmax: float | None = None, accumulate: bool = False,
+    slr: float = 10.0, mixed: str = "split",
 ) -> VarSpec:
     """The VarSpec to plot with: built-in settings plus the user's unit, colour and range choices."""
     spec = VARS.get(name) or VarSpec(name.replace("_", " "), native_units, "viridis")
+    if spec.level_kind == "snow":
+        # liquid mm -> snow cm at the given snow-to-liquid ratio
+        spec = replace(spec, scale=spec.scale * slr / 10.0, label=spec.label.format(slr=slr))
     if imperial and spec.units in IMPERIAL:
         units, a, b = IMPERIAL[spec.units]
-        spec = replace(spec, units=units, scale=spec.scale * a, offset=spec.offset * a + b,
-                       levels=IMPERIAL_LEVELS.get(name, ()))
+        spec = replace(spec, units=units, scale=spec.scale * a, offset=spec.offset * a + b)
+    if spec.level_kind:
+        spec = replace(spec, levels=LEVELS[(spec.level_kind, imperial, accumulate and spec.period_sum)])
+    if spec.period_sum:
+        if accumulate:
+            spec = replace(spec, label=f"Accumulated {spec.label} since init", accumulate=True)
+        else:
+            spec = replace(spec, label=f"{step} h {spec.label}", units=f"{spec.units} / {step} h")
     if spec.step_label:
-        spec = replace(spec, label=spec.label.format(h=step), units=spec.units.format(h=step))
+        spec = replace(spec, label=spec.label.format(h=step))
+    spec = replace(spec, mixed=mixed)
     if cmap:
         spec = replace(spec, cmap=cmap)
     if vmin is not None or vmax is not None:
@@ -284,9 +357,37 @@ def display_spec(
     return spec
 
 
+def precip_by_type(point: xr.Dataset, spec: VarSpec, step: int) -> xr.DataArray:
+    """Per-step precipitation (mm) credited to spec.ptype by the categorical flags."""
+    total = point[PRECIP_TOTAL].transpose("ensemble_member", "lead_time")
+    if step == 3:
+        total = debucket(total, "sum")
+    flag = point[spec.ptype].transpose("ensemble_member", "lead_time")
+    if spec.mixed == "split":
+        n_types = sum(point[f].transpose("ensemble_member", "lead_time") for f in PTYPE_FLAGS)
+        share = xr.where(n_types > 0, flag / n_types.where(n_types > 0), 0.0)
+    else:
+        share = flag
+    return (total * share).where(total.notnull())
+
+
+def accumulate_steps(da: xr.DataArray) -> xr.DataArray:
+    """Running total along lead time; missing steps count as zero, but stay NaN in the plot.
+
+    Lead 0 (no precipitation period yet) starts the total at 0.
+    """
+    vals = da.values
+    acc = np.nancumsum(np.nan_to_num(vals, nan=0.0), axis=1)
+    lead0 = da.lead_time.values == np.timedelta64(0, "s")
+    acc = np.where(np.isnan(vals) & ~lead0[None, :], np.nan, acc)
+    return da.copy(data=acc)
+
+
 def derive(point: xr.Dataset, name: str, spec: VarSpec, step: int) -> xr.DataArray:
     """Return the requested variable (raw or derived) in display units, dims (member, lead)."""
-    if spec.sources:
+    if spec.ptype:
+        da = precip_by_type(point, spec, step)
+    elif spec.sources:
         u, v = (point[s] for s in spec.sources)
         da = np.hypot(u, v)
     else:
@@ -298,8 +399,10 @@ def derive(point: xr.Dataset, name: str, spec: VarSpec, step: int) -> xr.DataArr
         da = da.where(da <= hi)
     if spec.bucket and step == 3:
         da = debucket(da, spec.bucket)
-    da = da * spec.scale + spec.offset
-    return da.transpose("ensemble_member", "lead_time")
+    da = (da * spec.scale + spec.offset).transpose("ensemble_member", "lead_time")
+    if spec.accumulate:
+        da = accumulate_steps(da)
+    return da
 
 
 # --------------------------------------------------------------------------
@@ -459,6 +562,13 @@ def main(argv: list[str] | None = None) -> None:
                    help="colour-scale minimum(s) in display units: one for all or one per --var; 'auto' to skip")
     p.add_argument("--vmax", nargs="+", metavar="V", help="colour-scale maximum(s); as --vmin")
     p.add_argument("--nlevels", type=int, default=12, help="number of colour bins (default 12)")
+    p.add_argument("--accumulate", action="store_true",
+                   help="precipitation and precip-type amounts as running totals since init")
+    p.add_argument("--slr", type=float, default=10.0,
+                   help="snow-to-liquid ratio for snowfall depth (default 10, i.e. 10:1)")
+    p.add_argument("--mixed", choices=("split", "full"), default="split",
+                   help="when several precip types are flagged at once: split the amount equally "
+                        "(default; reads all four flags) or credit it in full to each (reads one)")
     p.add_argument("--list-vars", action="store_true", help="list variables and exit")
     a = p.parse_args(argv)
 
@@ -469,8 +579,8 @@ def main(argv: list[str] | None = None) -> None:
             print(f"  {v:50s} {ds[v].attrs.get('units', '')}")
         print("derived:")
         for v, s in VARS.items():
-            if s.sources:
-                print(f"  {v:50s} from {', '.join(s.sources)}")
+            if s.sources or s.ptype:
+                print(f"  {v:50s} from {', '.join(var_sources(v))}")
         return
     if a.lat is None or a.lon is None:
         p.error("--lat and --lon are required")
@@ -482,6 +592,8 @@ def main(argv: list[str] | None = None) -> None:
         p.error("--nlevels must be at least 2")
     if a.workers < 1:
         p.error("--workers must be at least 1")
+    if a.slr <= 0:
+        p.error("--slr must be positive")
 
     def per_var(values, flag, conv):
         if not values:
@@ -513,7 +625,7 @@ def main(argv: list[str] | None = None) -> None:
     lon = wrap_lon(a.lon)
     set_concurrency(a.workers)
     ds = open_dataset()
-    sources = raw_sources(a.var)
+    sources = raw_sources(a.var, a.mixed)
     unknown = [s for s in sources if s not in ds.data_vars]
     if unknown:
         p.error(f"unknown variable(s): {', '.join(unknown)} (see --list-vars)")
@@ -529,7 +641,7 @@ def main(argv: list[str] | None = None) -> None:
 
     specs = {
         name: display_spec(name, a.step, point[name].attrs.get("units", "") if name in point else "",
-                           a.imperial, cm, lo, hi)
+                           a.imperial, cm, lo, hi, a.accumulate, a.slr, a.mixed)
         for name, cm, lo, hi in zip(a.var, cmaps, vmins, vmaxs)
     }
     out = a.out or Path(f"gefs_chiclet_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
