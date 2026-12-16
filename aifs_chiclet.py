@@ -16,6 +16,10 @@ Examples
     python aifs_chiclet.py --lat 35.0 --lon -97.5 --var temperature_2m
     python aifs_chiclet.py --lat 33.75 --lon -84.4 \
         --var temperature_2m precipitation_surface wind_speed_10m --hours 240
+    python aifs_chiclet.py --lat 40.0 --lon -105.0 --var temperature_2m \
+        --imperial --cmap coolwarm --vmin 0 --vmax 60
+    python aifs_chiclet.py --lat 40.0 --lon -105.0 \
+        --var temperature_2m precipitation_surface --cmap turbo Blues --vmin -10 auto --vmax 30 auto
     python aifs_chiclet.py --list-vars
 
 Data: ECMWF AIFS ENS forecast data processed by dynamical.org from ECMWF Open
@@ -25,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import matplotlib
@@ -55,6 +59,8 @@ class VarSpec:
     sequential_from_zero: bool = False  # e.g. precip: white at 0
     sources: tuple[str, ...] = ()  # for derived variables
     levels: tuple[float, ...] = ()  # fixed colour levels; values below the first are white
+    vmin: float | None = None  # user colour range; None = automatic
+    vmax: float | None = None
 
 
 # Display settings per variable. Anything in the archive not listed here is
@@ -93,6 +99,16 @@ VARS: dict[str, VarSpec] = {
         "100 m wind speed", "m s⁻¹", "YlOrRd", sequential_from_zero=True,
         sources=("wind_u_100m", "wind_v_100m"),
     ),
+}
+# Imperial conversions, keyed on the metric display unit: (unit, scale, offset).
+# Pressure (hPa = mb), heights, cloud cover and radiation keep their units.
+IMPERIAL = {
+    "°C": ("°F", 1.8, 32.0),
+    "mm / 6 h": ("in / 6 h", 1 / 25.4, 0.0),
+    "m s⁻¹": ("mph", 2.236936, 0.0),
+}
+IMPERIAL_LEVELS = {
+    "precipitation_surface": (0.01, 0.02, 0.05, 0.1, 0.15, 0.25, 0.5, 0.75, 1, 1.5, 2, 3),
 }
 DIVERGING = {"wind_u_10m", "wind_v_10m", "wind_u_100m", "wind_v_100m"}
 
@@ -167,16 +183,32 @@ def find_latest_run(
                        "(try --allow-partial or --init).")
 
 
-def derive(point: xr.Dataset, name: str) -> xr.DataArray:
+def display_spec(
+    name: str, native_units: str = "", imperial: bool = False, cmap: str | None = None,
+    vmin: float | None = None, vmax: float | None = None,
+) -> VarSpec:
+    """The VarSpec to plot with: built-in settings plus the user's unit, colour and range choices."""
+    spec = VARS.get(name) or VarSpec(name.replace("_", " "), native_units, "viridis")
+    if imperial and spec.units in IMPERIAL:
+        units, a, b = IMPERIAL[spec.units]
+        spec = replace(spec, units=units, scale=spec.scale * a, offset=spec.offset * a + b,
+                       levels=IMPERIAL_LEVELS.get(name, ()))
+    if cmap:
+        spec = replace(spec, cmap=cmap)
+    if vmin is not None or vmax is not None:
+        spec = replace(spec, vmin=vmin, vmax=vmax, levels=())  # a user range replaces fixed levels
+    return spec
+
+
+def derive(point: xr.Dataset, name: str, spec: VarSpec | None = None) -> xr.DataArray:
     """Return the requested variable (raw or derived) in display units, dims (member, lead)."""
-    spec = VARS.get(name)
-    if spec and spec.sources:
+    spec = spec or display_spec(name)
+    if spec.sources:
         u, v = (point[s] for s in spec.sources)
         da = np.hypot(u, v)
     else:
         da = point[name]
-    if spec:
-        da = da * spec.scale + spec.offset
+    da = da * spec.scale + spec.offset
     return da.transpose("ensemble_member", "lead_time")
 
 
@@ -203,12 +235,23 @@ def make_norm(name: str, data: np.ndarray, spec: VarSpec, cmap_name: str, nlev: 
     elif name in DIVERGING:
         m = max(abs(lo), abs(hi), 1e-6)
         lo, hi = -m, m
+    user_range = spec.vmin is not None and spec.vmax is not None
+    lo = spec.vmin if spec.vmin is not None else lo
+    hi = spec.vmax if spec.vmax is not None else hi
     if hi <= lo:
         hi = lo + 1.0
-    levels = matplotlib.ticker.MaxNLocator(nbins=nlev).tick_values(lo, hi)
+    if user_range:  # exact user bounds, evenly split
+        levels = np.linspace(lo, hi, nlev + 1)
+    else:
+        levels = matplotlib.ticker.MaxNLocator(nbins=nlev).tick_values(lo, hi)
+        if spec.vmin is not None:
+            levels = levels[levels >= lo] if levels[0] < lo else levels
+            levels = np.unique(np.concatenate([[lo], levels]))
+        if spec.vmax is not None:
+            levels = np.unique(np.concatenate([levels[levels <= hi], [hi]]))
     base = plt.get_cmap(cmap_name)
     colors = base(np.linspace(0, 1, len(levels) + 1))
-    if spec.sequential_from_zero:
+    if spec.sequential_from_zero and levels[0] <= 0:
         colors[:2] = (1, 1, 1, 1)  # lowest bin (≈0, e.g. no rain) shown white
     cmap = ListedColormap(colors[1:-1])
     cmap.set_under(colors[0])
@@ -218,13 +261,13 @@ def make_norm(name: str, data: np.ndarray, spec: VarSpec, cmap_name: str, nlev: 
     return cmap, norm
 
 
-def plot_panel(ax, cax, da: xr.DataArray, name: str, valid_times: pd.DatetimeIndex, mean_gap: float):
-    spec = VARS.get(name, VarSpec(name.replace("_", " "), da.attrs.get("units", ""), "viridis"))
+def plot_panel(ax, cax, da: xr.DataArray, name: str, spec: VarSpec, valid_times: pd.DatetimeIndex,
+               mean_gap: float, nlev: int = 12):
     members = da.values  # (51, nlead)
     with warnings.catch_warnings():  # all-NaN columns (e.g. precip at lead 0) stay NaN
         warnings.simplefilter("ignore", RuntimeWarning)
         mean = np.nanmean(members, axis=0, keepdims=True)
-    cmap, norm = make_norm(name, members, spec, spec.cmap)
+    cmap, norm = make_norm(name, members, spec, spec.cmap, nlev)
 
     # Column edges in date space, centred on each valid time.
     x = mdates.date2num(valid_times.to_pydatetime())
@@ -261,7 +304,8 @@ def plot_panel(ax, cax, da: xr.DataArray, name: str, valid_times: pd.DatetimeInd
 
 
 def make_figure(point: xr.Dataset, names: list[str], init: pd.Timestamp, req_lat: float,
-                req_lon: float, max_lead: pd.Timedelta, out: Path, location: str | None):
+                req_lon: float, max_lead: pd.Timedelta, out: Path, location: str | None,
+                specs: dict[str, VarSpec] | None = None, nlev: int = 12):
     point = point.sel(lead_time=slice(None, max_lead.to_timedelta64()))
     valid = pd.DatetimeIndex(init + pd.to_timedelta(point.lead_time.values))
 
@@ -272,8 +316,10 @@ def make_figure(point: xr.Dataset, names: list[str], init: pd.Timestamp, req_lat
         len(names), 2, figsize=(width, fig_h_panel * len(names) + 0.8),
         gridspec_kw=dict(width_ratios=[1, 0.015]), squeeze=False, layout="constrained",
     )
+    specs = specs or {}
     for (ax, cax), name in zip(axes, names):
-        plot_panel(ax, cax, derive(point, name), name, valid, mean_gap=0.8)
+        spec = specs.get(name) or display_spec(name, point[name].attrs.get("units", "") if name in point else "")
+        plot_panel(ax, cax, derive(point, name, spec), name, spec, valid, mean_gap=0.8, nlev=nlev)
 
     locator = mdates.DayLocator()
     for ax, _ in axes:
@@ -313,6 +359,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--name", help="optional place name for the title")
     p.add_argument("--out", type=Path, help="output PNG (default: aifs_chiclet_<lat>_<lon>_<init>.png)")
     p.add_argument("--csv", action="store_true", help="also write the plotted values to CSV")
+    p.add_argument("--imperial", action="store_true",
+                   help="°F, inches, mph (pressure stays hPa/mb; heights stay m/dam)")
+    p.add_argument("--cmap", nargs="+", metavar="NAME",
+                   help="matplotlib colormap(s), e.g. turbo or RdBu_r: one for all panels or one per --var")
+    p.add_argument("--vmin", nargs="+", metavar="V",
+                   help="colour-scale minimum(s) in display units: one for all or one per --var; 'auto' to skip")
+    p.add_argument("--vmax", nargs="+", metavar="V", help="colour-scale maximum(s); as --vmin")
+    p.add_argument("--nlevels", type=int, default=12, help="number of colour bins (default 12)")
     p.add_argument("--list-vars", action="store_true", help="list variables and exit")
     a = p.parse_args(argv)
 
@@ -332,6 +386,34 @@ def main(argv: list[str] | None = None) -> None:
         p.error("--lat must be within -90..90")
     if not 0 <= a.hours <= 360:
         p.error("--hours must be within 0..360")
+    if a.nlevels < 2:
+        p.error("--nlevels must be at least 2")
+
+    def per_var(values, flag, conv):
+        if not values:
+            return [None] * len(a.var)
+        if len(values) not in (1, len(a.var)):
+            p.error(f"{flag} takes 1 value or one per --var ({len(a.var)}), got {len(values)}")
+        try:
+            vals = [conv(v) for v in values]
+        except ValueError as e:
+            p.error(f"{flag}: {e}")
+        return vals * len(a.var) if len(vals) == 1 else vals
+
+    def num(v):
+        return None if v.lower() == "auto" else float(v)
+
+    def cmap_name(v):
+        if v not in matplotlib.colormaps:
+            raise ValueError(f"unknown colormap {v!r} (see matplotlib's colormap list)")
+        return v
+
+    cmaps = per_var(a.cmap, "--cmap", cmap_name)
+    vmins = per_var(a.vmin, "--vmin", num)
+    vmaxs = per_var(a.vmax, "--vmax", num)
+    for name, lo, hi in zip(a.var, vmins, vmaxs):
+        if lo is not None and hi is not None and hi <= lo:
+            p.error(f"{name}: --vmax ({hi}) must be greater than --vmin ({lo})")
 
     lon = wrap_lon(a.lon)
     ds = open_dataset()
@@ -348,18 +430,24 @@ def main(argv: list[str] | None = None) -> None:
         init, point = find_latest_run(ds, sources, a.lat, lon, max_lead, a.allow_partial)
 
     out = a.out or Path(f"aifs_chiclet_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
-    make_figure(point, a.var, init, a.lat, lon, max_lead, out, a.name)
+    specs = {
+        name: display_spec(name, point[name].attrs.get("units", "") if name in point else "",
+                           a.imperial, cm, lo, hi)
+        for name, cm, lo, hi in zip(a.var, cmaps, vmins, vmaxs)
+    }
+    make_figure(point, a.var, init, a.lat, lon, max_lead, out, a.name, specs, a.nlevels)
     print(f"wrote {out}")
 
     if a.csv:
         pt = point.sel(lead_time=slice(None, max_lead.to_timedelta64()))
         frames = []
         for name in a.var:
-            da = derive(pt, name)
+            da = derive(pt, name, specs[name])
             df = da.to_pandas().T  # rows lead_time, cols member
             df.columns = [f"m{int(c):02d}" for c in df.columns]
             df["mean"] = df.mean(axis=1)
             df.insert(0, "valid_time", init + df.index)
+            df.insert(0, "units", specs[name].units)
             df.insert(0, "variable", name)
             frames.append(df)
         csv = out.with_suffix(".csv")
