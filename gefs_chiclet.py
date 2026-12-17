@@ -523,7 +523,7 @@ def plot_panel(ax, cax, da: xr.DataArray, name: str, spec: VarSpec, valid_times:
 
     # Day separators at 00 UTC.
     for d in pd.date_range(valid_times[0].ceil("D"), valid_times[-1], freq="D"):
-        ax.axvline(mdates.date2num(d.to_pydatetime()), color="k", lw=0.6, alpha=0.5)
+        ax.axvline(mdates.date2num(d.to_pydatetime()), color="0.5", lw=0.5, alpha=0.35, zorder=1.5)
     for s in ("top", "right", "left"):
         ax.spines[s].set_visible(False)
 
