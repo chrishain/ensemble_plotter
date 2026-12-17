@@ -261,8 +261,37 @@ def make_norm(name: str, data: np.ndarray, spec: VarSpec, cmap_name: str, nlev: 
     return cmap, norm
 
 
+def auto_decimals(data: np.ndarray) -> int:
+    """Decimal places for cell labels, from the typical size of the values."""
+    finite = np.abs(data[np.isfinite(data)])
+    if finite.size == 0:
+        return 0
+    big = np.nanpercentile(finite, 95)
+    return 0 if big >= 20 else (1 if big >= 1 else 2)
+
+
+def annotate_cells(ax, x: np.ndarray, yc: np.ndarray, values: np.ndarray, cmap, norm,
+                   decimals: int, fontsize: float, blank_zero: bool):
+    """Write each cell's value at its centre, black or white to suit the fill colour."""
+    for i, y in enumerate(yc):
+        for j, xv in enumerate(x):
+            v = values[i, j]
+            if not np.isfinite(v):
+                continue
+            txt = f"{v:.{decimals}f}"
+            if float(txt) == 0:
+                if blank_zero:
+                    continue
+                txt = txt.lstrip("-")  # no "-0.0"
+            r, g, b, _ = cmap(norm(v))
+            colour = "white" if 0.299 * r + 0.587 * g + 0.114 * b < 0.5 else "black"
+            ax.text(xv, y, txt, ha="center", va="center", fontsize=fontsize, color=colour,
+                    clip_on=True)
+
+
 def plot_panel(ax, cax, da: xr.DataArray, name: str, spec: VarSpec, valid_times: pd.DatetimeIndex,
-               mean_gap: float, nlev: int = 12):
+               mean_gap: float, nlev: int = 12, values: str | None = None,
+               decimals: int | None = None):
     members = da.values  # (51, nlead)
     with warnings.catch_warnings():  # all-NaN columns (e.g. precip at lead 0) stay NaN
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -282,6 +311,14 @@ def plot_panel(ax, cax, da: xr.DataArray, name: str, spec: VarSpec, valid_times:
     kw = dict(cmap=cmap, norm=norm, edgecolors="white", linewidth=0.3, shading="flat")
     im = ax.pcolormesh(xe, ye_members, np.ma.masked_invalid(members), **kw)
     ax.pcolormesh(xe, ye_mean, np.ma.masked_invalid(mean), **{**kw, "linewidth": 0.6})
+
+    if values:
+        dec = auto_decimals(members) if decimals is None else decimals
+        blank = spec.sequential_from_zero
+        if values == "all":
+            annotate_cells(ax, x, np.arange(n) + 0.5, members, cmap, norm, dec, 5, blank)
+        annotate_cells(ax, x, [ye_mean.mean()], mean, cmap, norm, dec,
+                       6 if values == "all" else 7, blank)
 
     ax.set_ylim(ye_mean[-1], 0)
     ticks = [0.5] + [i + 0.5 for i in range(5, n, 5)] + [ye_mean.mean()]
@@ -305,13 +342,17 @@ def plot_panel(ax, cax, da: xr.DataArray, name: str, spec: VarSpec, valid_times:
 
 def make_figure(point: xr.Dataset, names: list[str], init: pd.Timestamp, req_lat: float,
                 req_lon: float, max_lead: pd.Timedelta, out: Path, location: str | None,
-                specs: dict[str, VarSpec] | None = None, nlev: int = 12):
+                specs: dict[str, VarSpec] | None = None, nlev: int = 12,
+                values: str | None = None, decimals: int | None = None):
     point = point.sel(lead_time=slice(None, max_lead.to_timedelta64()))
     valid = pd.DatetimeIndex(init + pd.to_timedelta(point.lead_time.values))
 
     ncol = len(valid)
     width = min(max(8.0, 0.22 * ncol + 3), 22)
     fig_h_panel = 6.0
+    if values == "all":  # room for a number in every cell
+        width = 0.36 * ncol + 3
+        fig_h_panel = 0.16 * (point.sizes["ensemble_member"] + 3)
     fig, axes = plt.subplots(
         len(names), 2, figsize=(width, fig_h_panel * len(names) + 0.8),
         gridspec_kw=dict(width_ratios=[1, 0.015]), squeeze=False, layout="constrained",
@@ -319,7 +360,8 @@ def make_figure(point: xr.Dataset, names: list[str], init: pd.Timestamp, req_lat
     specs = specs or {}
     for (ax, cax), name in zip(axes, names):
         spec = specs.get(name) or display_spec(name, point[name].attrs.get("units", "") if name in point else "")
-        plot_panel(ax, cax, derive(point, name, spec), name, spec, valid, mean_gap=0.8, nlev=nlev)
+        plot_panel(ax, cax, derive(point, name, spec), name, spec, valid, mean_gap=0.8, nlev=nlev,
+                   values=values, decimals=decimals)
 
     locator = mdates.DayLocator()
     for ax, _ in axes:
@@ -367,6 +409,10 @@ def main(argv: list[str] | None = None) -> None:
                    help="colour-scale minimum(s) in display units: one for all or one per --var; 'auto' to skip")
     p.add_argument("--vmax", nargs="+", metavar="V", help="colour-scale maximum(s); as --vmin")
     p.add_argument("--nlevels", type=int, default=12, help="number of colour bins (default 12)")
+    p.add_argument("--values", nargs="?", const="all", choices=("all", "mean"),
+                   help="print the numeric value in each chiclet: 'all' (default when given "
+                        "bare; enlarges the figure) or 'mean' (ensemble-mean row only)")
+    p.add_argument("--decimals", type=int, help="decimal places for --values (default: automatic)")
     p.add_argument("--list-vars", action="store_true", help="list variables and exit")
     a = p.parse_args(argv)
 
@@ -435,7 +481,8 @@ def main(argv: list[str] | None = None) -> None:
                            a.imperial, cm, lo, hi)
         for name, cm, lo, hi in zip(a.var, cmaps, vmins, vmaxs)
     }
-    make_figure(point, a.var, init, a.lat, lon, max_lead, out, a.name, specs, a.nlevels)
+    make_figure(point, a.var, init, a.lat, lon, max_lead, out, a.name, specs, a.nlevels,
+                a.values, a.decimals)
     print(f"wrote {out}")
 
     if a.csv:

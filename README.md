@@ -59,6 +59,8 @@ it with `--out`.
 | `--cmap NAME [...]` | Any matplotlib colormap (`turbo`, `viridis`, `RdBu_r`, ...). |
 | `--vmin V [...]`, `--vmax V [...]` | Colour-scale range in the displayed units. |
 | `--nlevels N` | Number of colour bins (default 12). |
+| `--values [all\|mean]` | Print each chiclet's number inside its box. `all` (the default when the flag is given bare) labels every cell and enlarges the figure so the numbers fit; `mean` labels only the ensemble-mean row and keeps the normal size. Text is black or white to suit the cell colour; zeros are left blank for variables whose scale starts at zero (precipitation, snow, CAPE …) so dry periods stay clean. |
+| `--decimals N` | Decimal places for `--values` (default: automatic — 0 for values ≳20, 1 for ≳1, else 2). |
 | `--name TEXT` | Place name for the title. |
 | `--csv` | Also write the plotted values (every member and the mean) to CSV. |
 | `--out FILE` | Output PNG path. |
