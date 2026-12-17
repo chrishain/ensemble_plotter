@@ -593,7 +593,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--workers", type=int, default=64,
                    help="concurrent field downloads (default 64)")
     p.add_argument("--name", help="optional place name for the title")
-    p.add_argument("--out", type=Path, help="output PNG (default: gefs_chiclet_<lat>_<lon>_<init>.png)")
+    p.add_argument("--out", type=Path, help="output PNG (default: gefs_chiclet_<vars>_<lat>_<lon>_<init>.png)")
     p.add_argument("--csv", action="store_true", help="also write the plotted values to CSV")
     p.add_argument("--imperial", action="store_true",
                    help="°F, inches, mph, ft, miles (pressure stays hPa/mb)")
@@ -689,7 +689,7 @@ def main(argv: list[str] | None = None) -> None:
                            a.imperial, cm, lo, hi, a.accumulate, a.slr, a.mixed)
         for name, cm, lo, hi in zip(a.var, cmaps, vmins, vmaxs)
     }
-    out = a.out or Path(f"gefs_chiclet_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
+    out = a.out or Path(f"gefs_chiclet_{'-'.join(a.var)}_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
     make_figure(point, a.var, specs, a.step, init, a.lat, lon, out, a.name, a.nlevels,
                 a.values, a.decimals)
     print(f"wrote {out}")

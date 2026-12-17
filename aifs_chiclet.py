@@ -399,7 +399,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--allow-partial", action="store_true",
                    help="use the newest run even if it is still arriving (missing cells grey)")
     p.add_argument("--name", help="optional place name for the title")
-    p.add_argument("--out", type=Path, help="output PNG (default: aifs_chiclet_<lat>_<lon>_<init>.png)")
+    p.add_argument("--out", type=Path, help="output PNG (default: aifs_chiclet_<vars>_<lat>_<lon>_<init>.png)")
     p.add_argument("--csv", action="store_true", help="also write the plotted values to CSV")
     p.add_argument("--imperial", action="store_true",
                    help="°F, inches, mph (pressure stays hPa/mb; heights stay m/dam)")
@@ -475,7 +475,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         init, point = find_latest_run(ds, sources, a.lat, lon, max_lead, a.allow_partial)
 
-    out = a.out or Path(f"aifs_chiclet_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
+    out = a.out or Path(f"aifs_chiclet_{'-'.join(a.var)}_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
     specs = {
         name: display_spec(name, point[name].attrs.get("units", "") if name in point else "",
                            a.imperial, cm, lo, hi)
