@@ -5,3 +5,4 @@ __pycache__/
 # generated plots and data
 *.png
 *.csv
+!us_stations.csv

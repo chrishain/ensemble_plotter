@@ -757,6 +757,10 @@ def main(argv: list[str] | None = None) -> None:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--lat", type=float, help="latitude, degrees north")
     p.add_argument("--lon", type=float, help="longitude, degrees east (-180..180 or 0..360)")
+    p.add_argument("--site", help="ASOS/ICAO station ID instead of --lat/--lon, e.g. KHSV "
+                                  "(looked up in us_stations.csv; 'HSV' also works)")
+    p.add_argument("--stations", type=Path, help="station CSV for --site "
+                                                 "(default: us_stations.csv next to this script)")
     p.add_argument("--var", nargs="+", default=["temperature_2m"],
                    help="one or more variables (one panel each); see --list-vars")
     p.add_argument("--hours", type=int, default=MAX_HOURS,
@@ -769,7 +773,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--workers", type=int, default=64,
                    help="concurrent field downloads (default 64)")
     p.add_argument("--name", help="optional place name for the title")
-    p.add_argument("--out", type=Path, help="output PNG (default: ifs_chiclet_<vars>_<lat>_<lon>_<init>.png)")
+    p.add_argument("--out", type=Path, help="output PNG (default: ifs_chiclet_<vars>_<site or lat_lon>_<init>.png)")
     p.add_argument("--csv", action="store_true", help="also write the plotted values to CSV")
     p.add_argument("--imperial", action="store_true",
                    help="°F, inches, mph, ft (pressure stays hPa/mb)")
@@ -794,6 +798,20 @@ def main(argv: list[str] | None = None) -> None:
     if a.list_vars:
         list_vars(arc)
         return
+    site_tag = None
+    if a.site:
+        if a.lat is not None or a.lon is not None:
+            p.error("give either --site or --lat/--lon, not both")
+        import stations
+
+        try:
+            st = stations.lookup(a.site, a.stations or stations.DEFAULT_CSV)
+        except LookupError as e:
+            p.error(str(e))
+        a.lat, a.lon = st.lat, st.lon
+        a.name = a.name or st.label
+        site_tag = st.icao
+        print(f"{st.label}: {st.lat:.3f}, {st.lon:.3f}")
     if a.lat is None or a.lon is None:
         p.error("--lat and --lon are required")
     if not -90 <= a.lat <= 90:
@@ -858,7 +876,8 @@ def main(argv: list[str] | None = None) -> None:
                            a.imperial, cm, lo, hi, a.accumulate, a.slr)
         for name, cm, lo, hi in zip(a.var, cmaps, vmins, vmaxs)
     }
-    out = a.out or Path(f"ifs_chiclet_{'-'.join(a.var)}_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
+    where = site_tag or f"{a.lat:.2f}_{lon:.2f}"
+    out = a.out or Path(f"ifs_chiclet_{'-'.join(a.var)}_{where}_{init:%Y%m%d%H}.png")
     make_figure(point, a.var, specs, init, a.lat, lon, out, a.name, a.nlevels, a.values, a.decimals)
     print(f"wrote {out}")
 

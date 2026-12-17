@@ -392,6 +392,10 @@ def main(argv: list[str] | None = None) -> None:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--lat", type=float, help="latitude, degrees north")
     p.add_argument("--lon", type=float, help="longitude, degrees east (-180..180 or 0..360)")
+    p.add_argument("--site", help="ASOS/ICAO station ID instead of --lat/--lon, e.g. KHSV "
+                                  "(looked up in us_stations.csv; 'HSV' also works)")
+    p.add_argument("--stations", type=Path, help="station CSV for --site "
+                                                 "(default: us_stations.csv next to this script)")
     p.add_argument("--var", nargs="+", default=["temperature_2m"],
                    help="one or more variables (one panel each); see --list-vars")
     p.add_argument("--hours", type=int, default=360, help="max lead time to plot (h), default 360")
@@ -399,7 +403,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--allow-partial", action="store_true",
                    help="use the newest run even if it is still arriving (missing cells grey)")
     p.add_argument("--name", help="optional place name for the title")
-    p.add_argument("--out", type=Path, help="output PNG (default: aifs_chiclet_<vars>_<lat>_<lon>_<init>.png)")
+    p.add_argument("--out", type=Path, help="output PNG (default: aifs_chiclet_<vars>_<site or lat_lon>_<init>.png)")
     p.add_argument("--csv", action="store_true", help="also write the plotted values to CSV")
     p.add_argument("--imperial", action="store_true",
                    help="°F, inches, mph (pressure stays hPa/mb; heights stay m/dam)")
@@ -426,6 +430,20 @@ def main(argv: list[str] | None = None) -> None:
             if s.sources:
                 print(f"  {v:45s} from {', '.join(s.sources)}")
         return
+    site_tag = None
+    if a.site:
+        if a.lat is not None or a.lon is not None:
+            p.error("give either --site or --lat/--lon, not both")
+        import stations
+
+        try:
+            st = stations.lookup(a.site, a.stations or stations.DEFAULT_CSV)
+        except LookupError as e:
+            p.error(str(e))
+        a.lat, a.lon = st.lat, st.lon
+        a.name = a.name or st.label
+        site_tag = st.icao
+        print(f"{st.label}: {st.lat:.3f}, {st.lon:.3f}")
     if a.lat is None or a.lon is None:
         p.error("--lat and --lon are required")
     if not -90 <= a.lat <= 90:
@@ -475,7 +493,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         init, point = find_latest_run(ds, sources, a.lat, lon, max_lead, a.allow_partial)
 
-    out = a.out or Path(f"aifs_chiclet_{'-'.join(a.var)}_{a.lat:.2f}_{lon:.2f}_{init:%Y%m%d%H}.png")
+    where = site_tag or f"{a.lat:.2f}_{lon:.2f}"
+    out = a.out or Path(f"aifs_chiclet_{'-'.join(a.var)}_{where}_{init:%Y%m%d%H}.png")
     specs = {
         name: display_spec(name, point[name].attrs.get("units", "") if name in point else "",
                            a.imperial, cm, lo, hi)

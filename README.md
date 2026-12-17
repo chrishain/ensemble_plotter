@@ -32,6 +32,9 @@ machines. No credentials are needed: all data is public on AWS Open Data.
 # AIFS: 2 m temperature at Oklahoma City, newest run, full 15 days
 python aifs_chiclet.py --lat 35.47 --lon -97.52 --var temperature_2m --name "Oklahoma City"
 
+# Any script: use an ASOS station ID instead of --lat/--lon
+python gefs_chiclet.py --site KHSV --var temperature_2m total_precipitation_surface --imperial
+
 # GEFS: temperature, precipitation and wind speed in imperial units
 python gefs_chiclet.py --lat 41.88 --lon -87.63 \
     --var temperature_2m total_precipitation_surface wind_speed_10m --imperial
@@ -48,7 +51,7 @@ python ifs_chiclet.py --lat 51.51 --lon -0.13 --name London \
 python gefs_chiclet.py --list-vars
 ```
 
-Each run writes a PNG named like `gefs_chiclet_<vars>_<lat>_<lon>_<init>.png` (several `--var` names are joined with `-`). Change
+Each run writes a PNG named like `gefs_chiclet_<vars>_<lat>_<lon>_<init>.png`, or `gefs_chiclet_<vars>_<site>_<init>.png` with `--site` (several `--var` names are joined with `-`). Change
 it with `--out`.
 
 ## Options (all scripts)
@@ -56,6 +59,8 @@ it with `--out`.
 | Option | Meaning |
 |---|---|
 | `--lat`, `--lon` | Point to plot. Longitude may be -180–180 or 0–360. The nearest 0.25° grid point is used, and the title shows both. |
+| `--site ID` | An ASOS/ICAO station ID such as `KHSV`, instead of `--lat`/`--lon`. Its coordinates come from `us_stations.csv` (about 2,200 US sites). Case doesn't matter, and a 3-letter ID such as `HSV` finds `KHSV` (or `P…` in Alaska/Hawaii). The station name goes in the title unless you give `--name`. |
+| `--stations FILE` | Use a different station CSV for `--site` (columns `ICAO`, `NAME`, `STATE`, `LAT`, `LON`). |
 | `--var NAME [NAME ...]` | One or more variables; each gets its own panel. |
 | `--hours N` | Last lead time to plot (default: the model's full range). |
 | `--init TIME` | A specific run, e.g. `2026-12-15T12`, instead of the latest. |
